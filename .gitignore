@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.env
+startup.log
+*.7z
+*.zip
+.output/
