@@ -5,3 +5,5 @@ startup.log
 *.7z
 *.zip
 .output/
+data.db
+*.db
