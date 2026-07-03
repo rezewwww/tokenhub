@@ -1789,7 +1789,6 @@ let payOrderNo = null; let payPollTimer = null; let selectedPayMethod = 'alipay'
 function selectPayMethod(method) {
   selectedPayMethod = method;
   document.querySelectorAll('.pay-method-btn').forEach(b => b.classList.toggle('active', b.dataset.method === method));
-  if (payOrderNo) generateQR();
 }
 async function loadRecharge(){
   try {
@@ -1834,11 +1833,27 @@ async function openPayModal(amountFen, label) {
     const data = await api('/api/payment/create', { method:'POST', body:JSON.stringify({ amount: amountFen, method: selectedPayMethod }) });
     payOrderNo = data.order_no;
     document.getElementById('payModalOrder').textContent = `订单号: ${data.order_no}`;
-    document.getElementById('payStatus').textContent = '请使用对应 App 扫码支付';
-    generateQR(); startPayPoll();
+    if (data.real_payment) {
+      // 真实支付宝支付
+      document.getElementById('payStatus').textContent = '请打开支付宝 App 扫码支付';
+      document.getElementById('qrContainer').innerHTML = '';
+      if (data.qr_code) {
+        new QRCode(document.getElementById('qrContainer'), {
+          text: data.qr_code,
+          width: 200, height: 200,
+          colorDark: '#1d1d1f', colorLight: '#ffffff',
+          correctLevel: QRCode.CorrectLevel.M
+        });
+      }
+    } else {
+      // Mock 支付
+      document.getElementById('payStatus').textContent = '请使用对应 App 扫码支付';
+      generateMockQR();
+    }
+    startPayPoll();
   } catch(e) { showToast(e.message, 'error'); closePayModal(); }
 }
-function generateQR() {
+function generateMockQR() {
   const container = document.getElementById('qrContainer'); container.innerHTML = '';
   const qrText = `${API_BASE}/api/payment/mock/pay?order_no=${payOrderNo}&method=${selectedPayMethod}`;
   try { new QRCode(container, { text: qrText, width: 200, height: 200, colorDark: '#1d1d1f', colorLight: '#ffffff', correctLevel: QRCode.CorrectLevel.M }); }

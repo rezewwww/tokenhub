@@ -16,7 +16,7 @@ import string
 import threading
 import base64
 from functools import wraps
-from datetime import datetime, timedelta
+from cryptography.fernet import Fernet
 
 import bcrypt
 import jwt
@@ -25,6 +25,13 @@ from flask import Flask, request, Response, jsonify, stream_with_context, send_f
 from dotenv import load_dotenv, set_key
 
 from models import get_db, init_db, DB_TYPE
+
+# 支付宝当面付（可选，未配置 Key 则自动降级为 Mock 支付）
+try:
+    from alipay_f2f import create_qr_pay, verify_notify, check_order_status
+    ALIPAY_F2F_AVAILABLE = True
+except ImportError:
+    ALIPAY_F2F_AVAILABLE = False
 
 # ========== 初始化 ==========
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
@@ -1430,7 +1437,7 @@ def recharge_plans():
 @app.route("/api/payment/create", methods=["POST"])
 @require_user
 def payment_create():
-    """用户创建充值订单。"""
+    """用户创建充值订单。支持支付宝当面付真实支付（配置后自动启用）。"""
     body = request.get_json(silent=True)
     if not body:
         return jsonify({"error": "无效的请求体"}), 400
@@ -1445,11 +1452,57 @@ def payment_create():
 
     order_no = _generate_order_no()
     user_id = g.current_user["user_id"]
-
-    # 生成模拟支付 URL（本地环境无法调用真实支付 API）
-    # 真实环境中这里应调用支付宝/微信的统一下单接口，获取支付链接或二维码链接
     base_url = f"{request.scheme}://{request.host}"
-    pay_url = f"{base_url}/api/payment/mock/pay?order_no={order_no}&amount={amount}&method={method}"
+
+    # 判断是否已配置真实支付宝支付
+    alipay_app_id = os.getenv("ALIPAY_APP_ID", "").strip()
+    alipay_private_key = os.getenv("ALIPAY_PRIVATE_KEY", "").strip()
+
+    use_real_alipay = (
+        ALIPAY_F2F_AVAILABLE and
+        method == "alipay" and
+        bool(alipay_app_id) and
+        bool(alipay_private_key)
+    )
+
+    qr_code = ""
+    pay_url = ""
+
+    if use_real_alipay:
+        # 调用支付宝当面付生成付款二维码
+        notify_url = f"{base_url}/api/payment/notify/alipay"
+        alipay_public_key = os.getenv("ALIPAY_PUBLIC_KEY", "")
+        sandbox = os.getenv("ALIPAY_SANDBOX", "").lower() == "true"
+
+        result = create_qr_pay(
+            app_id=alipay_app_id,
+            private_key=alipay_private_key,
+            order_no=order_no,
+            amount=amount,
+            subject=f"TokenHub 充值 ¥{amount / 100:.2f}",
+            notify_url=notify_url,
+            sandbox=sandbox,
+        )
+
+        if not result.get("success"):
+            logger.error(f"[支付] 支付宝下单失败: {result.get('error', '未知错误')}")
+            db = get_db()
+            cursor = db.execute(
+                "INSERT INTO recharge_records (user_id, amount, method, status, order_no, pay_url) "
+                "VALUES (?, ?, ?, 'failed', ?, ?)",
+                (user_id, amount, method, order_no, "")
+            )
+            record_id = cursor.lastrowid
+            db.commit()
+            db.close()
+            return jsonify({"error": f"支付宝下单失败: {result.get('error', '')}"}), 502
+
+        qr_code = result.get("qr_code", "")
+        pay_url = qr_code  # 前端显示二维码
+        logger.info(f"[支付] 支付宝当面付订单已创建: order_no={order_no}, amount={amount}")
+    else:
+        # Mock 支付（开发测试用）
+        pay_url = f"{base_url}/api/payment/mock/pay?order_no={order_no}&amount={amount}&method={method}"
 
     db = get_db()
     cursor = db.execute(
@@ -1461,14 +1514,16 @@ def payment_create():
     db.commit()
     db.close()
 
-    logger.info(f"[支付] 创建订单: user_id={user_id}, order_no={order_no}, amount={amount}, method={method}")
+    logger.info(f"[支付] 创建订单: user_id={user_id}, order_no={order_no}, amount={amount}, method={method}, real={use_real_alipay}")
     return jsonify({
         "status": "ok",
         "order_no": order_no,
         "amount": amount,
         "method": method,
         "pay_url": pay_url,
+        "qr_code": qr_code,
         "record_id": record_id,
+        "real_payment": use_real_alipay,
     })
 
 
@@ -1501,8 +1556,8 @@ def payment_status(order_no):
 
 @app.route("/api/payment/notify/alipay", methods=["POST"])
 def payment_notify_alipay():
-    """支付宝异步通知回调（模拟）。
-    真实环境中需验证支付宝签名，然后更新订单状态。
+    """支付宝异步通知回调。
+    已配置支付宝公钥时验证真实签名，否则使用 Mock 模式。
     """
     # 支付宝通知参数为 form-data
     data = request.form.to_dict() if request.form else request.get_json(silent=True) or {}
@@ -1526,8 +1581,21 @@ def payment_notify_alipay():
         db.close()
         return "success"
 
-    # 真实环境需验证签名 + 检查 trade_status == "TRADE_SUCCESS"
-    # 此处模拟：直接标记为已完成
+    # 已配置支付宝公钥 → 真实签名验证
+    alipay_public_key = os.getenv("ALIPAY_PUBLIC_KEY", "").strip()
+    if alipay_public_key and ALIPAY_F2F_AVAILABLE and trade_status:
+        if trade_status != "TRADE_SUCCESS":
+            logger.warning(f"[支付回调] 支付宝订单未支付: order_no={order_no}, status={trade_status}")
+            db.close()
+            return "success"
+
+        if not verify_notify(data, alipay_public_key):
+            logger.error(f"[支付回调] 支付宝签名验证失败: order_no={order_no}")
+            db.close()
+            return "failure"
+        logger.info(f"[支付回调] 支付宝签名验证通过: order_no={order_no}")
+
+    # Mock 模式或签名验证通过 → 直接标记为已完成
     db.execute(
         "UPDATE recharge_records SET status = 'completed' WHERE order_no = ?",
         (order_no,)
